@@ -15,7 +15,7 @@ import { eventSlug } from './helpers/slug.mjs';
 import { calcQualityScore, autoPublishStatus } from './helpers/quality.mjs';
 import { fingerprint } from './helpers/dedup.mjs';
 import { geocode } from './helpers/geocode.mjs';
-import { SUPABASE_URL, SUPABASE_KEY, sbPost, sbGet } from './helpers/supabase.mjs';
+import { sbPost, sbGet } from './helpers/supabase.mjs';
 
 // ── Valid CarsAndCrews event types ──────────────────────────────────────────
 const VALID_EVENT_TYPES = new Set([
@@ -105,22 +105,23 @@ export function buildRow(show, geo) {
     event_type: eventType,
     date: startDate,
     end_date: show.end_date || null,
+    start_time: show.time_start || show.start_time || null,
+    end_time: show.time_end || show.end_time || null,
+    location_name: show.location_name || show.venue || null,
+    address: cleanAddress(show.address, show.city, show.state),
     city: show.city || null,
     state: show.state || null,
     zip: show.zip || null,
-    address: cleanAddress(show.address, show.city, show.state),
     lat: geo?.lat || null,
     lng: geo?.lng || null,
+    website: show.website || show.source_url || null,
+    registration_url: show.registration_url || null,
     source: 'crawled',
     source_url: show.source_url || null,
-    organizer_website: show.website || show.source_url || null,
-    claimed: false,
     is_charity: isCharity,
     recurring_schedule: (show.date === 'recurring' ? show.recurring_schedule : null)
       || show.recurring_schedule || null,
     contact_email: show.contact_email || null,
-    start_time: show.time_start || show.start_time || null,
-    end_time: show.time_end || show.end_time || null,
     ...fees,
   };
 
@@ -166,7 +167,7 @@ export async function fetchExistingKeys() {
 
 // ── Import Events ───────────────────────────────────────────────────────────
 
-export async function importEvents(filePath, { dryRun = false, skipEnrich = false } = {}) {
+export async function importEvents(filePath, { dryRun = false } = {}) {
   const raw = JSON.parse(readFileSync(filePath, 'utf-8'));
   const shows = Array.isArray(raw) ? raw : raw.shows || raw.events || [];
   console.log(`Importing ${shows.length} events from ${filePath}...`);
@@ -238,8 +239,7 @@ export async function importEvents(filePath, { dryRun = false, skipEnrich = fals
 const isMain = process.argv[1]?.endsWith('import.mjs');
 if (isMain) {
   const file = process.argv[2];
-  if (!file) { console.error('Usage: node src/import.mjs <file.json> [--dry-run] [--skip-enrich]'); process.exit(1); }
+  if (!file) { console.error('Usage: node src/import.mjs <file.json> [--dry-run]'); process.exit(1); }
   const dryRun = process.argv.includes('--dry-run');
-  const skipEnrich = process.argv.includes('--skip-enrich');
-  importEvents(file, { dryRun, skipEnrich }).catch(e => { console.error('Fatal:', e); process.exit(1); });
+  importEvents(file, { dryRun }).catch(e => { console.error('Fatal:', e); process.exit(1); });
 }

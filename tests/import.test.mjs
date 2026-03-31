@@ -86,7 +86,6 @@ describe('buildRow', () => {
     expect(row.slug).toContain('portland');
     expect(row.slug).toContain('or');
     expect(row.source).toBe('crawled');
-    expect(row.claimed).toBe(false);
     expect(row.status).toBeDefined();
     expect(row.data_quality_score).toBeDefined();
   });
@@ -94,6 +93,25 @@ describe('buildRow', () => {
   it('sets source to crawled per spec', () => {
     const row = buildRow({ name: 'Test', date: '2026-06-01' }, null);
     expect(row.source).toBe('crawled');
+  });
+
+  it('includes location_name from source data', () => {
+    const row = buildRow({ name: 'Test', location_name: 'City Park' }, null);
+    expect(row.location_name).toBe('City Park');
+  });
+
+  it('falls back to venue for location_name', () => {
+    const row = buildRow({ name: 'Test', venue: 'Fairgrounds' }, null);
+    expect(row.location_name).toBe('Fairgrounds');
+  });
+
+  it('includes website and registration_url', () => {
+    const row = buildRow({
+      name: 'Test', website: 'https://example.com',
+      registration_url: 'https://example.com/register',
+    }, null);
+    expect(row.website).toBe('https://example.com');
+    expect(row.registration_url).toBe('https://example.com/register');
   });
 
   it('includes geo coords when provided', () => {
