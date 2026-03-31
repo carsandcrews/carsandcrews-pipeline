@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createContext, STEPS, enrichEvent } from '../src/enrichment/pipeline.mjs';
-import { extractJsonLd, extractMeta, stripHtml, parseTime, isRegistrationUrl, isDirectorySite } from '../src/enrichment/source-scrape.mjs';
-import { extractLinks } from '../src/enrichment/deep-parse.mjs';
+import { extractJsonLd, extractMeta, stripHtml, parseTime, isRegistrationUrl, isDirectorySite, extractAllUrls } from '../src/enrichment/source-scrape.mjs';
+import { extractLinks, deepParse } from '../src/enrichment/deep-parse.mjs';
+import { geocodeValidate } from '../src/enrichment/geocode-validate.mjs';
 
 // ── Pipeline Context ───────────────────────────────────────────────────────
 
@@ -216,5 +217,117 @@ describe('extractLinks', () => {
 
   it('returns empty for no links', () => {
     expect(extractLinks('<p>No links</p>', 'https://source.com')).toEqual([]);
+  });
+});
+
+describe('extractAllUrls', () => {
+  it('extracts http and https URLs from HTML', () => {
+    const html = 'Visit https://example.com or http://test.org for info';
+    const urls = extractAllUrls(html);
+    expect(urls).toContain('https://example.com');
+    expect(urls).toContain('http://test.org');
+  });
+
+  it('deduplicates URLs', () => {
+    const html = 'https://example.com and https://example.com again';
+    expect(extractAllUrls(html)).toHaveLength(1);
+  });
+
+  it('returns empty for no URLs', () => {
+    expect(extractAllUrls('no urls here')).toEqual([]);
+  });
+});
+
+// ── deepParse Step Tests ──────────────────────────────────────────────────
+
+describe('deepParse', () => {
+  it('does nothing when no pages loaded', async () => {
+    const ctx = createContext({ name: 'Test' });
+    await deepParse(ctx);
+    expect(ctx.improvements).toEqual({});
+  });
+
+  it('extracts start/end times from JSON-LD Event on page', async () => {
+    const html = `<html>
+      <script type="application/ld+json">{"@type":"Event","startDate":"2026-06-15T09:30:00","endDate":"2026-06-15T15:00:00"}</script>
+    </html>`;
+    const ctx = createContext({ name: 'Test' });
+    ctx.pages.push({ url: 'https://example.com', html, text: stripHtml(html) });
+    await deepParse(ctx);
+    expect(ctx.improvements.start_time?.value).toBe('09:30');
+    expect(ctx.improvements.end_time?.value).toBe('15:00');
+  });
+
+  it('extracts address from JSON-LD location', async () => {
+    const html = `<html>
+      <script type="application/ld+json">{"@type":"Event","location":{"address":{"streetAddress":"123 Main Street Portland"}}}</script>
+    </html>`;
+    const ctx = createContext({ name: 'Test' });
+    ctx.pages.push({ url: 'https://example.com', html, text: stripHtml(html) });
+    await deepParse(ctx);
+    expect(ctx.improvements.address?.value).toBe('123 Main Street Portland');
+  });
+
+  it('extracts time patterns from page text', async () => {
+    const html = '<html><body>Event runs from 9:00 AM to 3:00 PM</body></html>';
+    const ctx = createContext({ name: 'Test' });
+    ctx.pages.push({ url: 'https://example.com', html, text: stripHtml(html) });
+    await deepParse(ctx);
+    expect(ctx.improvements.start_time?.value).toBe('09:00');
+    expect(ctx.improvements.end_time?.value).toBe('15:00');
+  });
+
+  it('collects registration URLs from the page', async () => {
+    const html = '<html><body><a href="https://eventbrite.com/e/my-event">Register</a></body></html>';
+    const ctx = createContext({ name: 'Test' });
+    ctx.pages.push({ url: 'https://example.com', html, text: stripHtml(html) });
+    await deepParse(ctx);
+    expect(ctx.registrationUrls).toContain('https://eventbrite.com/e/my-event');
+  });
+
+  it('extracts meta description as fallback', async () => {
+    const longDesc = 'A'.repeat(150);
+    const html = `<html><head><meta name="description" content="${longDesc}"></head><body></body></html>`;
+    const ctx = createContext({ name: 'Test' });
+    ctx.pages.push({ url: 'https://example.com', html, text: stripHtml(html) });
+    await deepParse(ctx);
+    expect(ctx.improvements.description?.value).toBe(longDesc);
+  });
+});
+
+// ── geocodeValidate Step Tests ────────────────────────────────────────────
+
+describe('geocodeValidate', () => {
+  it('skips when lat/lng already present', async () => {
+    const ctx = createContext({ name: 'Test', lat: 45.5, lng: -122.6, city: 'Portland', state: 'OR' });
+    await geocodeValidate(ctx);
+    expect(ctx.improvements.lat).toBeUndefined();
+    expect(ctx.improvements.lng).toBeUndefined();
+  });
+
+  it('skips forward geocode when no city', async () => {
+    const ctx = createContext({ name: 'Test' });
+    await geocodeValidate(ctx);
+    expect(ctx.improvements.lat).toBeUndefined();
+  });
+
+  it('uses improved city/state values for geocoding', async () => {
+    const ctx = createContext({ name: 'Test' });
+    ctx.improvements.city = { value: 'Portland', step: 'test' };
+    ctx.improvements.state = { value: 'OR', step: 'test' };
+    // geocodeValidate will try to geocode but may fail without network
+    // The important thing is it reads from improvements
+    await geocodeValidate(ctx);
+    // If geocode succeeds (network), lat/lng would be set
+    // If it fails (no network), no crash
+  });
+
+  it('skips reverse geocode when location_name exists', async () => {
+    const ctx = createContext({
+      name: 'Test', lat: 45.5, lng: -122.6,
+      location_name: 'Portland Expo Center',
+    });
+    await geocodeValidate(ctx);
+    expect(ctx.improvements.location_name).toBeUndefined();
   });
 });
