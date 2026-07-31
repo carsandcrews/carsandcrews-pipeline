@@ -45,7 +45,8 @@ export function decodeHtmlEntities(str) {
   if (str == null) return null;
   if (str === '') return '';
   return str
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -53,6 +54,7 @@ export function decodeHtmlEntities(str) {
     .replace(/&#8211;/g, '\u2013')
     .replace(/&#8212;/g, '\u2014')
     .replace(/&#038;/g, '&')
+    .replace(/&apos;/g, "'")
     .replace(/&nbsp;/g, ' ')
     .trim();
 }
@@ -66,6 +68,111 @@ const MONTH_MAP = {
 };
 
 function pad(n) { return String(n).padStart(2, '0'); }
+
+function stripNonContentHtml(html) {
+  return (html || '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, ' ');
+}
+
+function normalizeAddressText(text) {
+  return decodeHtmlEntities(text || '')
+    .replace(/<br\s*\/?>/gi, ', ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\+\s*google\s*map/gi, '')
+    .replace(/\b(?:United States|USA|US)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+,/g, ',')
+    .replace(/,{2,}/g, ',')
+    .replace(/^,|,$/g, '')
+    .trim();
+}
+
+function normalizeTextBlock(text) {
+  return decodeHtmlEntities(text || '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const GENERIC_DESCRIPTION_PATTERNS = [
+  /get full details for .*carcruisefinder\.com/i,
+  /we'?ll send you weekly updates about events in your area/i,
+  /you can find registration\/show info at the link below/i,
+  /find more car shows on carcruisefinder\.com/i,
+];
+
+function cleanDescription(text) {
+  return decodeHtmlEntities(text || '')
+    .replace(/^CarCruiseFinder\.com does not sell tickets or collect payments for this event\.\s*/i, '')
+    .replace(/^Get full details for .*?carcruisefinder\.com\.?\s*/i, '')
+    .trim();
+}
+
+function isGenericDescription(text) {
+  const cleaned = cleanDescription(text);
+  return !cleaned || GENERIC_DESCRIPTION_PATTERNS.some(pattern => pattern.test(cleaned));
+}
+
+function extractBodyDescription(html) {
+  const eventSection = (html || '').match(/<div id="tribe-events-content"[\s\S]*?(?:<div id="tribe-events-footer"|<footer\b|<section id="comments"|$)/i)?.[0]
+    || html
+    || '';
+  const paragraphs = [];
+
+  for (const match of eventSection.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)) {
+    const text = cleanDescription(normalizeTextBlock(match[1]));
+    if (!text || text.length < 50) continue;
+    if (/^(?:«\s*)?back to listings$/i.test(text)) continue;
+    if (/^this event has passed\.?$/i.test(text)) continue;
+    if (/^(?:date|time|cost|venue|organizer|phone|email|website):/i.test(text)) continue;
+    if (isGenericDescription(text)) continue;
+    if (!paragraphs.includes(text)) paragraphs.push(text);
+    if (paragraphs.join(' ').length >= 500) break;
+  }
+
+  if (paragraphs.length === 0) return null;
+  return paragraphs.join(' ').substring(0, 2000);
+}
+
+function parseLooseAddress(raw) {
+  const normalized = normalizeAddressText(raw);
+  if (!normalized) return {};
+
+  const match = normalized.match(/^(.*?)(?:,\s*)?([A-Za-z .'-]+),\s*([A-Z]{2})(?:\s+(\d{5}(?:-\d{4})?))?$/i);
+  if (!match) return {};
+
+  const [, leading, city, stateCode, zip] = match;
+  const prefix = (leading || '').trim().replace(/,$/, '');
+  const hasStreet = /^\d/.test(prefix) || /\b(?:suite|ste|unit|building|bldg|lot|hwy|highway|road|rd|street|st|avenue|ave|boulevard|blvd|drive|dr|lane|ln|way|parkway|pkwy|circle|cir|court|ct|place|pl|terrace|ter)\b/i.test(prefix);
+
+  return {
+    address: hasStreet ? prefix : null,
+    city: city?.trim() || null,
+    state: stateCode?.toUpperCase() || null,
+    zip: zip || null,
+  };
+}
+
+async function mapConcurrent(items, limit, worker) {
+  const results = [];
+  let nextIndex = 0;
+
+  async function runWorker() {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      results[currentIndex] = await worker(items[currentIndex], currentIndex);
+    }
+  }
+
+  const workerCount = Math.max(1, Math.min(limit || 1, items.length || 1));
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results.filter(Boolean);
+}
 
 export function parseDate(str) {
   if (!str) return null;
@@ -144,6 +251,111 @@ export function classifyEventType(name) {
     if (pattern.test(name)) return type;
   }
   return 'car_show';
+}
+
+export function parseDetailDateTime(text) {
+  if (!text) return { date: null, time: null };
+  const date = parseDate(text);
+  const timeMatch = text.match(/\b(\d{1,2}):(\d{2})\s*(AM|PM)\b/i);
+
+  let time = null;
+  if (timeMatch) {
+    let hour = parseInt(timeMatch[1], 10);
+    const minute = timeMatch[2];
+    const meridiem = timeMatch[3].toUpperCase();
+    if (meridiem === 'PM' && hour < 12) hour += 12;
+    if (meridiem === 'AM' && hour === 12) hour = 0;
+    time = `${pad(hour)}:${minute}`;
+  }
+
+  return { date, time };
+}
+
+export function parseEventDetailPage(html, fallbackEvent = {}) {
+  const contentHtml = stripNonContentHtml(html);
+  const updates = {};
+  const firstMatch = regex => contentHtml.match(regex)?.[1] || null;
+
+  const title = contentHtml.match(/<h1[^>]*tribe-events-single-event-title[^>]*>([\s\S]*?)<\/h1>/i)?.[1];
+  if (title) updates.name = decodeHtmlEntities(title.replace(/<[^>]+>/g, '').trim());
+
+  const startText = contentHtml.match(/tribe-events-start-datetime[^>]*>\s*([^<]+?)\s*<\/abbr>/i)?.[1]
+    || contentHtml.match(/tribe-event-date-start[^>]*>\s*([^<]+?)\s*<\/span>/i)?.[1];
+  const endText = contentHtml.match(/tribe-events-end-datetime[^>]*>\s*([^<]+?)\s*<\/abbr>/i)?.[1]
+    || contentHtml.match(/tribe-event-date-end[^>]*>\s*([^<]+?)\s*<\/span>/i)?.[1];
+
+  const start = parseDetailDateTime(decodeHtmlEntities(startText || ''));
+  const end = parseDetailDateTime(decodeHtmlEntities(endText || ''));
+  const effectiveStartDate = start.date || fallbackEvent.date || null;
+  if (start.date) updates.date = start.date;
+  if (start.time) updates.start_time = start.time;
+  if (end.date && end.date !== effectiveStartDate && (!effectiveStartDate || end.date >= effectiveStartDate)) {
+    updates.end_date = end.date;
+  }
+  if (end.time) updates.end_time = end.time;
+
+  const venue = contentHtml.match(/tribe-events-calendar-list__event-venue-title[^>]*>\s*([\s\S]*?)\s*<\/span>/i)
+    || contentHtml.match(/tribe-venue[^>]*>\s*([\s\S]*?)\s*<\//i);
+  if (venue?.[1]) updates.location_name = decodeHtmlEntities(venue[1].replace(/<[^>]+>/g, '').trim());
+
+  const addressBlock = contentHtml.match(/<address[^>]*class="[^"]*tribe-events-address[^"]*"[^>]*>([\s\S]*?)<\/address>/i)
+    || contentHtml.match(/<address[^>]*>([\s\S]*?)<\/address>/i);
+  if (addressBlock?.[1]) {
+    const block = addressBlock[1];
+    const street = decodeHtmlEntities(block.match(/tribe-street-address[^>]*>\s*([\s\S]*?)\s*<\//i)?.[1]?.replace(/<[^>]+>/g, '').trim() || '');
+    const city = decodeHtmlEntities(block.match(/tribe-locality[^>]*>\s*([\s\S]*?)\s*<\//i)?.[1]?.replace(/<[^>]+>/g, '').trim() || '');
+    const stateCode = block.match(/tribe-region[^>]*>\s*([A-Z]{2})\s*<\//i)?.[1];
+    const zip = block.match(/tribe-postal-code[^>]*>\s*(\d{5}(?:-\d{4})?)\s*<\//i)?.[1];
+
+    if (street) updates.address = street;
+    if (city) updates.city = city;
+    if (stateCode) updates.state = stateCode.toUpperCase();
+    if (zip) updates.zip = zip;
+
+    if (!street || !city || !stateCode) {
+      const parsed = parseLooseAddress(block);
+      if (!updates.address && parsed.address) updates.address = parsed.address;
+      if (!updates.city && parsed.city) updates.city = parsed.city;
+      if (!updates.state && parsed.state) updates.state = parsed.state;
+      if (!updates.zip && parsed.zip) updates.zip = parsed.zip;
+    }
+  }
+
+  const anchorUrls = [...new Set([...contentHtml.matchAll(/<a[^>]+href="(https?:\/\/[^"#]+)"/gi)].map(match => match[1]))];
+  const externalUrls = anchorUrls.filter(url => !/carcruisefinder\.com/i.test(url));
+  const isNoiseUrl = url => /gmpg\.org\/xfn|googletagmanager\.com|google-analytics\.com|googlesyndication\.com|pagead2\.googlesyndication\.com|cdn\.jsdelivr\.net|cdnjs\.cloudflare\.com|google\.com\/maps|shortpixel\.ai|schema\.org|w3\.org|gravatar\.com|facebook\.com\/sharer|facebook\.com\/carcruisefinder|instagram\.com\/carcruisefinder|twitter\.com\/carcruisefinder|x\.com\/carcruisefinder|creator-spring\.com/i.test(url);
+  const contactEmail = decodeHtmlEntities(firstMatch(/href="mailto:([^"?#]+)[^">]*"/i) || firstMatch(/(?:email|contact)[:\s]+([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})\b/i));
+  const contactPhone = decodeHtmlEntities(
+    firstMatch(/href="tel:([^"?#]+)[^">]*"/i)
+    || firstMatch(/(?:phone|call|text)[:\s]+([2-9]\d{2}[\s.-]*[2-9]\d{2}[\s.-]*\d{4})\b/i),
+  )?.replace(/^1(?=\d{10}$)/, '');
+
+  if (contactEmail) updates.contact_email = contactEmail;
+  if (contactPhone) updates.contact_phone = contactPhone.replace(/\s+/g, ' ').trim();
+
+  const registrationUrl = contentHtml.match(/id="noThanksLink"[^>]*href="([^"]+)"/i)?.[1]
+    || externalUrls.find(url => /facebook\.com\/events|eventbrite\.com|forms\.gle|google\.com\/forms|jotform\.com|motorsportreg\.com/i.test(url));
+  if (registrationUrl) updates.registration_url = registrationUrl;
+
+  const organizerWebsite = externalUrls.find(url =>
+    !/facebook\.com\/events|eventbrite\.com|forms\.gle|google\.com\/forms|jotform\.com|motorsportreg\.com/i.test(url)
+    && !isNoiseUrl(url),
+  );
+  if (organizerWebsite) updates.organizer_website = organizerWebsite;
+
+  const descMatch = contentHtml.match(/<meta[^>]*(?:property|name)="description"[^>]*content="([^"]+)"/i)
+    || contentHtml.match(/<meta[^>]*content="([^"]+)"[^>]*(?:property|name)="description"/i)
+    || contentHtml.match(/<meta[^>]*(?:property|name)="og:description"[^>]*content="([^"]+)"/i)
+    || contentHtml.match(/<meta[^>]*content="([^"]+)"[^>]*(?:property|name)="og:description"/i);
+  const description = cleanDescription(descMatch?.[1] || '');
+  if (description && !isGenericDescription(description)) {
+    updates.description = description;
+  } else {
+    const bodyDescription = extractBodyDescription(contentHtml);
+    if (bodyDescription) updates.description = bodyDescription;
+  }
+
+  return Object.fromEntries(Object.entries(updates).filter(([, v]) => v != null && v !== ''));
 }
 
 // ── Street Suffixes (for city extraction) ──────────────────────────────────
@@ -233,7 +445,7 @@ export function parseCarCruiseFinderPage(html, stateCode) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-export async function scrapeState(stateCode, { fetchPage, maxPages = 15, delayMs = 2000 } = {}) {
+export async function scrapeState(stateCode, { fetchPage, maxPages = 15, delayMs = 500, detailConcurrency = 6 } = {}) {
   const slug = STATE_SLUG[stateCode];
   if (!slug) throw new Error(`Unknown state: ${stateCode}`);
   const baseUrl = `https://carcruisefinder.com/car-shows/category/${slug}/`;
@@ -250,7 +462,18 @@ export async function scrapeState(stateCode, { fetchPage, maxPages = 15, delayMs
 
     const pageEvents = parseCarCruiseFinderPage(html, stateCode);
     if (pageEvents.length === 0) break;
-    events.push(...pageEvents);
+
+    const enrichedEvents = await mapConcurrent(pageEvents, detailConcurrency, async event => {
+      if (event.source_url && /\/car-show\//i.test(event.source_url)) {
+        try {
+          const detailHtml = await fetchFn(event.source_url);
+          Object.assign(event, parseEventDetailPage(detailHtml, event));
+        } catch { /* fall back to list-page-only data */ }
+      }
+      return event;
+    });
+
+    events.push(...enrichedEvents);
 
     if (!html.includes(`page/${page + 1}/`) && !html.includes('tribe-events-nav-next')) break;
     page++;

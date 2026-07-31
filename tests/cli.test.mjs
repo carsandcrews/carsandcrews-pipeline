@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { cliParseArgs, cmdQuality } from '../src/cli.mjs';
+import * as cli from '../src/cli.mjs';
+
+const { cliParseArgs, cmdQuality } = cli;
 import { writeFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -80,6 +82,31 @@ describe('cliParseArgs', () => {
     expect(result.states).toEqual(['WA', 'OR']);
     expect(result.limit).toBe(10);
     expect(result.dryRun).toBe(true);
+  });
+
+  it('scrape command combines both source scrapers before deduping', async () => {
+    const carCruiseFinder = await import('../src/scrapers/car-cruise-finder.mjs');
+    const carsAndCoffee = await import('../src/scrapers/cars-and-coffee-directory.mjs');
+    const dedupMod = await import('../src/helpers/dedup.mjs');
+
+    vi.spyOn(carCruiseFinder, 'scrapeState').mockResolvedValue([
+      { name: 'Shared Event', date: '2026-07-01', city: 'Seattle', state: 'WA' },
+    ]);
+    vi.spyOn(carsAndCoffee, 'scrapeCarsAndCoffeeDirectoryState').mockResolvedValue([
+      { name: 'Shared Event', date: '2026-07-01', city: 'Seattle', state: 'WA' },
+      { name: 'Coffee Meet', date: 'recurring', city: 'Bellevue', state: 'WA' },
+    ]);
+    vi.spyOn(dedupMod, 'dedup').mockImplementation(events => events.filter((event, idx, arr) =>
+      idx === arr.findIndex(other => [other.name, other.date, other.city, other.state].join('|') === [event.name, event.date, event.city, event.state].join('|')),
+    ));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const result = await cli.run(['scrape', '--states', 'WA']);
+
+    expect(carCruiseFinder.scrapeState).toHaveBeenCalledWith('WA');
+    expect(carsAndCoffee.scrapeCarsAndCoffeeDirectoryState).toHaveBeenCalledWith('WA');
+    expect(result.events).toHaveLength(2);
   });
 });
 

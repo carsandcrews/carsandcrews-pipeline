@@ -13,7 +13,8 @@
 import { readFileSync } from 'fs';
 import { eventSlug } from './helpers/slug.mjs';
 import { calcQualityScore, autoPublishStatus } from './helpers/quality.mjs';
-import { fingerprint } from './helpers/dedup.mjs';
+import { fingerprint, locationFingerprint, normalizeUrl } from './helpers/dedup.mjs';
+import { isDirectorySite } from './enrichment/source-scrape.mjs';
 import { geocode } from './helpers/geocode.mjs';
 import { sbPost, sbGet } from './helpers/supabase.mjs';
 
@@ -34,7 +35,6 @@ function escapeRegex(s) {
 export function cleanAddress(address, city, state) {
   if (!address) return null;
   if (!city || !state) return address;
-  // Strip "City, ST ZIP, USA" suffix
   const pattern = new RegExp(
     `,?\\s*${escapeRegex(city)}\\s*,\\s*${escapeRegex(state)}(\\s+\\d{5}(-\\d{4})?)?(\\s*,\\s*(USA|United States|US))?\\s*$`,
     'i',
@@ -54,7 +54,6 @@ export function parseAdmissionFee(text) {
   };
   if (!text) return result;
 
-  // Free detection
   if (/\bfree\b|no charge|no cost|complimentary/i.test(text)) {
     result.is_free_spectator = true;
   }
@@ -65,15 +64,12 @@ export function parseAdmissionFee(text) {
     result.is_free_spectator = true;
   }
 
-  // Registration/entry fee: "$XX entry/registration"
   const regMatch = text.match(/\$(\d+(?:\.\d{2})?)\s*(?:entry|registration|per\s*(?:car|vehicle)|to\s*(?:enter|register|show))/i);
   if (regMatch) result.registration_fee_amount = parseFloat(regMatch[1]);
 
-  // Spectator/admission fee: "$XX spectator/admission"
   const specMatch = text.match(/\$(\d+(?:\.\d{2})?)\s*(?:spectator|admission|per\s*person|gate|viewing)/i);
   if (specMatch) result.spectator_fee_amount = parseFloat(specMatch[1]);
 
-  // Reverse pattern: "spectator: $XX"
   const specMatch2 = text.match(/(?:spectator|admission|gate)\s*(?:fee)?[:\s]*\$(\d+(?:\.\d{2})?)/i);
   if (specMatch2 && !result.spectator_fee_amount) {
     result.spectator_fee_amount = parseFloat(specMatch2[1]);
@@ -114,7 +110,7 @@ export function buildRow(show, geo) {
     zip: show.zip || null,
     lat: geo?.lat || null,
     lng: geo?.lng || null,
-    website: show.website || show.source_url || null,
+    website: show.website || show.organizer_website || show.source_url || null,
     registration_url: show.registration_url || null,
     source: 'crawled',
     source_url: show.source_url || null,
@@ -122,10 +118,12 @@ export function buildRow(show, geo) {
     recurring_schedule: (show.date === 'recurring' ? show.recurring_schedule : null)
       || show.recurring_schedule || null,
     contact_email: show.contact_email || null,
+    contact_phone: show.contact_phone || null,
+    organizer_name: show.organizer_name || null,
+    organizer_website: show.organizer_website || null,
     ...fees,
   };
 
-  // Quality scoring and auto-publish
   const { score } = calcQualityScore(row);
   row.data_quality_score = score;
   row.status = autoPublishStatus(row);
@@ -136,15 +134,35 @@ export function buildRow(show, geo) {
 // ── Dedup Check ─────────────────────────────────────────────────────────────
 
 /**
- * Check if an event already exists based on a pre-loaded set of fingerprint keys.
+ * Check if an event already exists based on a pre-loaded set of keys/URLs.
  * Also checks series key (name + empty date + city + state) for recurring dedup.
  */
-export function isDuplicate(name, city, state, date, existingKeys) {
-  const exactKey = fingerprint(name, date, city, state);
-  if (existingKeys.has(exactKey)) return true;
-  const seriesKey = fingerprint(name, '', city, state);
-  if (existingKeys.has(seriesKey)) return true;
-  return false;
+export function isDuplicate(showOrName, existingOrCity, state, date, maybeExistingKeys) {
+  const show = typeof showOrName === 'object' && showOrName !== null
+    ? showOrName
+    : { name: showOrName, city: existingOrCity, state, date };
+
+  const existing = maybeExistingKeys instanceof Set
+    ? { keys: maybeExistingKeys, urls: new Set(), locations: new Set() }
+    : (existingOrCity?.keys ? existingOrCity : { keys: existingOrCity || new Set(), urls: new Set(), locations: new Set() });
+
+  const exactKey = fingerprint(show.name, show.date, show.city, show.state);
+  if (existing.keys.has(exactKey)) return true;
+  const seriesKey = fingerprint(show.name, '', show.city, show.state);
+  if (existing.keys.has(seriesKey)) return true;
+
+  const locationKey = locationFingerprint(show);
+  if (locationKey && existing.locations?.has(locationKey)) return true;
+
+  const urls = [
+    show.source_url,
+    show.registration_url,
+    !isDirectorySite(show.website) ? show.website : null,
+    !isDirectorySite(show.organizer_website) ? show.organizer_website : null,
+  ]
+    .map(normalizeUrl)
+    .filter(Boolean);
+  return urls.some(url => existing.urls.has(url));
 }
 
 // ── Fetch existing event keys from Supabase ─────────────────────────────────
@@ -155,14 +173,28 @@ export async function fetchExistingKeys() {
   const allData = [];
   while (true) {
     const batch = await sbGet(
-      `events?select=name,date,city,state&limit=${PAGE}&offset=${offset}`,
+      `events?select=name,date,city,state,source_url,registration_url,website,organizer_website&limit=${PAGE}&offset=${offset}`,
     );
     if (!Array.isArray(batch) || batch.length === 0) break;
     allData.push(...batch);
     if (batch.length < PAGE) break;
     offset += PAGE;
   }
-  return new Set(allData.map(ev => fingerprint(ev.name, ev.date, ev.city, ev.state)));
+  return {
+    keys: new Set(allData.map(ev => fingerprint(ev.name, ev.date, ev.city, ev.state))),
+    urls: new Set(
+      allData
+        .flatMap(ev => [
+          ev.source_url,
+          ev.registration_url,
+          !isDirectorySite(ev.website) ? ev.website : null,
+          !isDirectorySite(ev.organizer_website) ? ev.organizer_website : null,
+        ])
+        .map(normalizeUrl)
+        .filter(Boolean),
+    ),
+    locations: new Set(allData.map(ev => locationFingerprint(ev)).filter(Boolean)),
+  };
 }
 
 // ── Import Events ───────────────────────────────────────────────────────────
@@ -172,8 +204,8 @@ export async function importEvents(filePath, { dryRun = false } = {}) {
   const shows = Array.isArray(raw) ? raw : raw.shows || raw.events || [];
   console.log(`Importing ${shows.length} events from ${filePath}...`);
 
-  const existingKeys = await fetchExistingKeys();
-  console.log(`Loaded ${existingKeys.size} existing events for dedup`);
+  const existing = await fetchExistingKeys();
+  console.log(`Loaded ${existing.keys.size} existing events for dedup`);
 
   const geocodeCache = {};
   const newEventIds = [];
@@ -181,7 +213,6 @@ export async function importEvents(filePath, { dryRun = false } = {}) {
 
   for (const show of shows) {
     try {
-      // Geocode
       const cacheKey = `${show.city}|${show.state}`;
       let geo = geocodeCache[cacheKey];
       if (!geo && show.city) {
@@ -191,11 +222,9 @@ export async function importEvents(filePath, { dryRun = false } = {}) {
 
       const row = buildRow(show, geo);
 
-      // Dedup check
-      const date = row.date;
-      if (isDuplicate(show.name, show.city, show.state, date, existingKeys)) {
+      if (isDuplicate({ ...show, ...row }, existing)) {
         skipped++;
-        console.log(`  skip (dup): ${show.name} (${show.city}, ${show.state}) ${date || 'no date'}`);
+        console.log(`  skip (dup): ${show.name} (${show.city}, ${show.state}) ${row.date || 'no date'}`);
         continue;
       }
 
@@ -205,7 +234,6 @@ export async function importEvents(filePath, { dryRun = false } = {}) {
         continue;
       }
 
-      // Insert with slug conflict retry
       let attempt = 0;
       while (attempt < 3) {
         const trySlug = attempt === 0 ? row.slug : `${row.slug}-${attempt + 1}`;
@@ -214,6 +242,17 @@ export async function importEvents(filePath, { dryRun = false } = {}) {
           const inserted = await sbPost('events', row);
           imported++;
           if (inserted?.[0]?.id) newEventIds.push(inserted[0].id);
+          existing.keys.add(fingerprint(row.name, row.date, row.city, row.state));
+          const locationKey = locationFingerprint(row);
+          if (locationKey) existing.locations.add(locationKey);
+          for (const url of [
+            row.source_url,
+            row.registration_url,
+            !isDirectorySite(row.website) ? row.website : null,
+            !isDirectorySite(row.organizer_website) ? row.organizer_website : null,
+          ].map(normalizeUrl).filter(Boolean)) {
+            existing.urls.add(url);
+          }
           console.log(`  ok: ${show.name} (${show.city}, ${show.state}) score=${row.data_quality_score}`);
           break;
         } catch (err) {

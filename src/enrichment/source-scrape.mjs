@@ -5,13 +5,26 @@ import { fetchUrl } from '../helpers/supabase.mjs';
 
 // ── HTML Parsing Helpers ───────────────────────────────────────────────────
 
+function pushJsonLdNode(results, node) {
+  if (!node) return;
+  if (Array.isArray(node)) {
+    for (const item of node) pushJsonLdNode(results, item);
+    return;
+  }
+  if (typeof node !== 'object') return;
+  results.push(node);
+  if (Array.isArray(node['@graph'])) {
+    for (const item of node['@graph']) pushJsonLdNode(results, item);
+  }
+}
+
 export function extractJsonLd(html) {
   const results = [];
   const re = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   for (const m of html.matchAll(re)) {
     try {
       const data = JSON.parse(m[1]);
-      results.push(...(Array.isArray(data) ? data : [data]));
+      pushJsonLdNode(results, data);
     } catch { /* ignore malformed JSON-LD */ }
   }
   return results;
@@ -47,6 +60,97 @@ export function parseTime(dateStr) {
   return null;
 }
 
+function firstString(...values) {
+  for (const value of values.flat(Infinity)) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+function hrefMatches(html, pattern) {
+  return [...html.matchAll(pattern)].map(match => match[1]).filter(Boolean);
+}
+
+export function extractMailtoLinks(html) {
+  return hrefMatches(html, /href=["']mailto:([^"'#?]+)["']/gi)
+    .map(value => decodeURIComponent(value).trim())
+    .filter(Boolean);
+}
+
+export function extractTelLinks(html) {
+  return hrefMatches(html, /href=["']tel:([^"'#]+)["']/gi)
+    .map(value => decodeURIComponent(value).trim())
+    .filter(Boolean);
+}
+
+export function extractEmail(text) {
+  return text?.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0] || null;
+}
+
+export function extractPhone(text) {
+  const match = text?.match(/(?:\+1[\s.-]*)?(?:\(?\d{3}\)?[\s.-]*)\d{3}[\s.-]*\d{4}/);
+  return match?.[0] || null;
+}
+
+export function extractEventStructuredData(ld) {
+  const types = Array.isArray(ld?.['@type']) ? ld['@type'] : [ld?.['@type']].filter(Boolean);
+  const isEvent = types.some(type => /event/i.test(type));
+  if (!isEvent) return null;
+
+  const location = ld.location || {};
+  const address = typeof location.address === 'string'
+    ? location.address
+    : location.address?.streetAddress;
+  const postalCode = location.address?.postalCode || null;
+  const organizers = Array.isArray(ld.organizer) ? ld.organizer : [ld.organizer].filter(Boolean);
+  const performers = Array.isArray(ld.performer) ? ld.performer : [ld.performer].filter(Boolean);
+  const organizer = organizers[0];
+  const performer = performers[0];
+  const offers = Array.isArray(ld.offers) ? ld.offers : [ld.offers].filter(Boolean);
+  const contactPoints = organizers.flatMap(item => Array.isArray(item?.contactPoint) ? item.contactPoint : [item?.contactPoint].filter(Boolean));
+
+  const registrationUrl = firstString(
+    offers.map(offer => offer?.url),
+    ld.registrationUrl,
+    ld.url,
+  );
+
+  const organizerWebsite = firstString(
+    organizers.map(item => item?.url),
+    performers.map(item => item?.url),
+    organizers.map(item => item?.sameAs),
+    ld.sameAs,
+  );
+
+  const contactEmail = firstString(
+    organizers.map(item => item?.email),
+    contactPoints.map(item => item?.email),
+    organizers.map(item => extractEmail(item?.description)),
+    extractEmail(ld.description),
+  );
+
+  const contactPhone = firstString(
+    organizers.map(item => item?.telephone),
+    contactPoints.map(item => item?.telephone),
+    organizers.map(item => extractPhone(item?.description)),
+    extractPhone(ld.description),
+  );
+
+  return {
+    start_time: parseTime(ld.startDate),
+    end_time: parseTime(ld.endDate),
+    address: address?.length > 10 ? address : null,
+    zip: postalCode,
+    location_name: firstString(location.name),
+    description: ld.description?.length > 100 ? ld.description.substring(0, 2000) : null,
+    organizer_name: firstString(organizers.map(item => item?.name), performers.map(item => item?.name)),
+    organizer_website: organizerWebsite,
+    registration_url: registrationUrl,
+    contact_email: contactEmail,
+    contact_phone: contactPhone,
+  };
+}
+
 // ── Step 1 ─────────────────────────────────────────────────────────────────
 
 export async function sourceScrape(ctx) {
@@ -58,18 +162,14 @@ export async function sourceScrape(ctx) {
   ctx.pages.push({ url: event.source_url, html, text: stripHtml(html) });
 
   for (const ld of extractJsonLd(html)) {
-    if (ld['@type'] === 'Event' || ld['@type']?.includes?.('Event')) {
-      if (ld.startDate) { const t = parseTime(ld.startDate); if (t) ctx.setImprovement('start_time', t, 'json-ld'); }
-      if (ld.endDate) { const t = parseTime(ld.endDate); if (t) ctx.setImprovement('end_time', t, 'json-ld'); }
-      if (ld.location?.address) {
-        const addr = typeof ld.location.address === 'string' ? ld.location.address : ld.location.address?.streetAddress;
-        if (addr?.length > 10) ctx.setImprovement('address', addr, 'json-ld');
-        if (ld.location.address?.postalCode) ctx.setImprovement('zip', ld.location.address.postalCode, 'json-ld');
-      }
-      if (ld.offers?.url) ctx.registrationUrls.push(ld.offers.url);
-      if (ld.url) ctx.organizerWebsites.push(ld.url);
-      if (ld.description?.length > 100)
-        ctx.setImprovement('description', ld.description.substring(0, 2000), 'json-ld');
+    const extracted = extractEventStructuredData(ld);
+    if (!extracted) continue;
+
+    for (const [field, value] of Object.entries(extracted)) {
+      if (!value) continue;
+      if (field === 'registration_url') ctx.registrationUrls.push(value);
+      else if (field === 'organizer_website') ctx.organizerWebsites.push(value);
+      else ctx.setImprovement(field, value, 'json-ld');
     }
   }
 
@@ -79,12 +179,19 @@ export async function sourceScrape(ctx) {
   for (const url of extractAllUrls(html)) {
     if (isRegistrationUrl(url)) ctx.registrationUrls.push(url);
   }
+
+  const mailto = extractMailtoLinks(html)[0] || extractEmail(stripHtml(html));
+  if (mailto) ctx.setImprovement('contact_email', mailto, 'mailto');
+
+  const tel = extractTelLinks(html)[0] || extractPhone(stripHtml(html));
+  if (tel) ctx.setImprovement('contact_phone', tel, 'tel');
 }
 
 // ── URL Helpers (shared across steps) ──────────────────────────────────────
 
 const DIRECTORY_SITES = [
-  /carcruisefinder\.com/i, /carshowsusa\.com/i, /dupontregistry\.com/i,
+  /carcruisefinder\.com/i, /carsandcoffeedirectory\.com/i, /carsandcoffee\.events/i,
+  /carshowsusa\.com/i, /dupontregistry\.com/i,
   /autoeventguide\.com/i, /cruisinusa\.com/i, /carshownation\.com/i,
 ];
 
@@ -98,7 +205,11 @@ const REGISTRATION_BLOCKLIST = [
 ];
 
 export function extractAllUrls(html) {
-  return [...new Set((html.match(/https?:\/\/[^\s"'<>]+/gi) || []))];
+  return [...new Set(
+    (html.match(/https?:\/\/[^\s"'<>]+/gi) || [])
+      .map(url => url.replace(/[),.;!?]+$/g, ''))
+      .filter(Boolean),
+  )];
 }
 
 export function isDirectorySite(url) {

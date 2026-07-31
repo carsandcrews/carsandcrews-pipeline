@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { buildRow, cleanAddress, parseAdmissionFee, isDuplicate } from '../src/import.mjs';
 
 // ── cleanAddress ────────────────────────────────────────────────────────────
@@ -105,13 +105,11 @@ describe('buildRow', () => {
     expect(row.location_name).toBe('Fairgrounds');
   });
 
-  it('includes website and registration_url', () => {
+  it('prefers organizer website for event website fallback', () => {
     const row = buildRow({
-      name: 'Test', website: 'https://example.com',
-      registration_url: 'https://example.com/register',
+      name: 'Test', organizer_website: 'https://club.example.com', source_url: 'https://directory.example.com/show',
     }, null);
-    expect(row.website).toBe('https://example.com');
-    expect(row.registration_url).toBe('https://example.com/register');
+    expect(row.website).toBe('https://club.example.com');
   });
 
   it('includes geo coords when provided', () => {
@@ -155,11 +153,9 @@ describe('buildRow', () => {
       'car_show', 'cars_and_coffee', 'cruise_in', 'cruise',
       'swap_meet', 'track_day', 'auction', 'workshop', 'meetup', 'other',
     ];
-    // known type passes through
     const row1 = buildRow({ name: 'Test', event_type: 'swap_meet' }, null);
     expect(validTypes).toContain(row1.event_type);
 
-    // unknown type defaults to car_show
     const row2 = buildRow({ name: 'Test', event_type: 'unknown_thing' }, null);
     expect(row2.event_type).toBe('car_show');
   });
@@ -169,17 +165,53 @@ describe('buildRow', () => {
 
 describe('isDuplicate', () => {
   it('detects duplicate in existing keys set', () => {
-    const existingKeys = new Set(['test show|2026-06-01|portland|OR']);
-    expect(isDuplicate('Test Show', 'Portland', 'OR', '2026-06-01', existingKeys)).toBe(true);
+    const existing = { keys: new Set(['test show|2026-06-01|portland|OR']), urls: new Set() };
+    expect(isDuplicate({ name: 'Test Show', city: 'Portland', state: 'OR', date: '2026-06-01' }, existing)).toBe(true);
   });
 
   it('returns false for new event', () => {
-    const existingKeys = new Set(['other show|2026-06-01|portland|OR']);
-    expect(isDuplicate('New Show', 'Portland', 'OR', '2026-06-01', existingKeys)).toBe(false);
+    const existing = { keys: new Set(['other show|2026-06-01|portland|OR']), urls: new Set() };
+    expect(isDuplicate({ name: 'New Show', city: 'Portland', state: 'OR', date: '2026-06-01' }, existing)).toBe(false);
   });
 
   it('checks series key (no date) as fallback', () => {
-    const existingKeys = new Set(['weekly cruise||portland|OR']);
-    expect(isDuplicate('Weekly Cruise', 'Portland', 'OR', '2026-06-15', existingKeys)).toBe(true);
+    const existing = { keys: new Set(['weekly cruise||portland|OR']), urls: new Set() };
+    expect(isDuplicate({ name: 'Weekly Cruise', city: 'Portland', state: 'OR', date: '2026-06-15' }, existing)).toBe(true);
+  });
+
+  it('dedupes on normalized source and registration URLs', () => {
+    const existing = {
+      keys: new Set(),
+      urls: new Set(['https://example.com/events/123', 'https://tickets.example.com/signup?id=7']),
+    };
+    expect(isDuplicate({
+      name: 'Fresh Show', city: 'Portland', state: 'OR', date: '2026-07-01',
+      source_url: 'https://example.com/events/123/?utm_source=fb',
+      registration_url: 'https://tickets.example.com/signup?id=7&fbclid=abc',
+    }, existing)).toBe(true);
+  });
+
+  it('does not dedupe unrelated events on shared directory organizer websites', () => {
+    const existing = {
+      keys: new Set(),
+      urls: new Set(['https://www.carsandcoffeedirectory.com']),
+      locations: new Set(),
+    };
+    expect(isDuplicate({
+      name: 'Fresh Show', city: 'Portland', state: 'OR', date: '2026-07-01',
+      organizer_website: 'https://www.carsandcoffeedirectory.com',
+    }, existing)).toBe(false);
+  });
+
+  it('dedupes on shared address/location fingerprints before insert', () => {
+    const existing = {
+      keys: new Set(),
+      urls: new Set(),
+      locations: new Set(['cruise gorge|2026-08-15|OR|123 oak street']),
+    };
+    expect(isDuplicate({
+      name: 'Cruise the Gorge', city: 'Oak Street Hood River', state: 'OR', date: '2026-08-15',
+      location_name: '123 Oak Street',
+    }, existing)).toBe(true);
   });
 });

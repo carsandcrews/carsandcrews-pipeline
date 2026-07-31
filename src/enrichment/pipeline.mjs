@@ -17,13 +17,24 @@
 import { sbGet, sbPatch } from '../helpers/supabase.mjs';
 import { calcQualityScore, autoPublishStatus } from '../helpers/quality.mjs';
 import { sourceScrape } from './source-scrape.mjs';
-import { deepParse } from './deep-parse.mjs';
+import { deepParse, extractOrganizerFromText } from './deep-parse.mjs';
 import { outboundLinks } from './outbound-links.mjs';
 import { webSearch } from './web-search.mjs';
 import { aiExtract } from './ai-extract.mjs';
 import { geocodeValidate } from './geocode-validate.mjs';
+import { extractAllUrls, extractEmail, extractPhone, isDirectorySite, isRegistrationUrl } from './source-scrape.mjs';
 
 // ── Pipeline Context ───────────────────────────────────────────────────────
+
+const SOCIAL_OR_CONTENT_HOST = /facebook\.com|instagram\.com|x\.com|twitter\.com|youtube\.com|tiktok\.com|youtu\.be|linktr\.ee/i;
+
+function classifyDescriptionUrls(text) {
+  const urls = extractAllUrls(text || '');
+  return {
+    registration: urls.find(url => isRegistrationUrl(url)) || null,
+    organizerWebsite: urls.find(url => !isRegistrationUrl(url) && !isDirectorySite(url) && !SOCIAL_OR_CONTENT_HOST.test(url)) || null,
+  };
+}
 
 export function createContext(event) {
   const ctx = {
@@ -40,6 +51,34 @@ export function createContext(event) {
       ctx.improvements[field] = { value, step };
     },
   };
+
+  if (event.description) {
+    if (!event.organizer_name) {
+      const organizer = extractOrganizerFromText(event.description);
+      if (organizer) ctx.setImprovement('organizer_name', organizer, 'description-text');
+    }
+
+    if (!event.contact_email) {
+      const email = extractEmail(event.description);
+      if (email) ctx.setImprovement('contact_email', email, 'description-text');
+    }
+
+    if (!event.contact_phone) {
+      const phone = extractPhone(event.description);
+      if (phone) ctx.setImprovement('contact_phone', phone, 'description-text');
+    }
+
+    const { registration, organizerWebsite } = classifyDescriptionUrls(event.description);
+    if (!event.registration_url && registration) {
+      ctx.registrationUrls.push(registration);
+      ctx.setImprovement('registration_url', registration, 'description-text');
+    }
+    if (!event.organizer_website && organizerWebsite) {
+      ctx.organizerWebsites.push(organizerWebsite);
+      ctx.setImprovement('organizer_website', organizerWebsite, 'description-text');
+    }
+  }
+
   return ctx;
 }
 

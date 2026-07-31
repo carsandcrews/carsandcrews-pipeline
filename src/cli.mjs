@@ -5,7 +5,7 @@
  * Commands:
  *   import <file.json> [--dry-run]   Import events from JSON file to Supabase
  *   quality <file.json>              Show quality scores without importing
- *   scrape [--states WA,OR] [--dry-run]  Scrape events from CarCruiseFinder
+ *   scrape [--states WA,OR] [--dry-run]  Scrape events from CarCruiseFinder + CarsAndCoffeeDirectory
  *   enrich [--limit N] [--event-id UUID] [--dry-run]  Enrich events
  *   banners [--limit N] [--event-id UUID] [--dry-run]  Find/generate banners
  *   full [--states WA,OR] [--dry-run]    Run all pipeline steps
@@ -55,7 +55,7 @@ function showUsage() {
 Commands:
   import <file.json> [--dry-run]   Import events from JSON file
   quality <file.json>              Show quality scores without importing
-  scrape                           Scrape events from CarCruiseFinder
+  scrape                           Scrape events from CarCruiseFinder + CarsAndCoffeeDirectory
   enrich                           Enrich events with missing data
   banners                          Find/generate banner images
   full                             Run all pipeline steps
@@ -120,7 +120,8 @@ async function cmdScrape(flags) {
   const { writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const { scrapeState, isValidEvent, ALL_STATES } = await import('./scrapers/car-cruise-finder.mjs');
-  const { dedup } = await import('./helpers/dedup.mjs');
+  const { scrapeCarsAndCoffeeDirectoryState } = await import('./scrapers/cars-and-coffee-directory.mjs');
+  const { dedup, collapseRecurringSeries } = await import('./helpers/dedup.mjs');
 
   const states = flags.states || ALL_STATES;
   const today = new Date().toISOString().split('T')[0];
@@ -130,9 +131,10 @@ async function cmdScrape(flags) {
   for (const stateCode of states) {
     console.log(`  ${stateCode}...`);
     try {
-      const events = await scrapeState(stateCode);
-      allEvents.push(...events);
-      console.log(`  ${stateCode}: ${events.length} events`);
+      const carCruiseFinderEvents = await scrapeState(stateCode);
+      const carsAndCoffeeEvents = await scrapeCarsAndCoffeeDirectoryState(stateCode);
+      allEvents.push(...carCruiseFinderEvents, ...carsAndCoffeeEvents);
+      console.log(`  ${stateCode}: ${carCruiseFinderEvents.length} CarCruiseFinder + ${carsAndCoffeeEvents.length} CarsAndCoffeeDirectory`);
     } catch (e) {
       console.error(`  ${stateCode} error: ${e.message}`);
     }
@@ -140,13 +142,14 @@ async function cmdScrape(flags) {
 
   const filtered = allEvents.filter(ev => isValidEvent(ev, today));
   const deduped = dedup(filtered);
-  console.log(`Collected: ${allEvents.length} raw, ${filtered.length} valid, ${deduped.length} unique`);
+  const seriesCollapsed = collapseRecurringSeries(deduped, today);
+  console.log(`Collected: ${allEvents.length} raw, ${filtered.length} valid, ${deduped.length} unique, ${seriesCollapsed.length} after recurring-series collapse`);
 
   const outFile = join(process.cwd(), `scraped-events-${today}.json`);
-  writeFileSync(outFile, JSON.stringify(deduped, null, 2));
+  writeFileSync(outFile, JSON.stringify(seriesCollapsed, null, 2));
   console.log(`Written to ${outFile}`);
 
-  return { events: deduped, file: outFile };
+  return { events: seriesCollapsed, file: outFile };
 }
 
 // ── Command: enrich ───────────────────────────────────────────────────────
